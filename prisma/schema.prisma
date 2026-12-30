@@ -1,0 +1,489 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ==========================================
+// Enums
+// ==========================================
+
+enum GlobalRole {
+  SUPER_ADMIN
+  RESIDENT
+}
+
+enum VillageAdminRole {
+  VILLAGE_CHIEF // 里長
+  VILLAGE_STAFF // 里幹事
+}
+
+enum IssueCategory {
+  ROAD_TRAFFIC  // 道路交通
+  STREETLIGHT   // 路燈照明
+  SANITATION    // 環境清潔
+  DRAINAGE      // 排水溝渠
+  PARK_FACILITY // 公園設施
+  SAFETY_ORDER  // 治安秩序
+  ANIMAL_CARE   // 動保防疫
+  OTHER         // 其他建議
+}
+
+enum IssueStatus {
+  PENDING     // 待受理
+  IN_PROGRESS // 處理中
+  REFERRED    // 已轉介
+  RESOLVED    // 已結案
+}
+
+enum MediaOwnerType {
+  ISSUE_REPORT     // 里民通報問題照
+  ISSUE_RESOLUTION // 管理者回覆完工照
+  ISSUE_COMMENT    // 留言附圖（預留）
+  BUSINESS_COVER   // 商家封面照
+  BUSINESS_GALLERY // 商家環境照
+}
+
+enum StorageProviderType {
+  RAILWAY_VOLUME
+  CLOUDFLARE_R2
+  AWS_S3
+}
+
+enum BusinessCategory {
+  FOOD_DRINK           // 餐飲美食
+  RETAIL               // 生活零售
+  REPAIR_HOME          // 水電修繕
+  BEAUTY_HEALTH        // 美容保健
+  EDUCATION_STUDIO     // 才藝工作室
+  PROFESSIONAL_SERVICE // 專業服務
+  OTHER                // 其他服務
+}
+
+enum BusinessStatus {
+  PENDING_REVIEW // 待審核
+  APPROVED       // 已上架
+  REJECTED       // 已退回
+  ARCHIVED       // 已下架
+}
+
+enum LinePushDeliveryStatus {
+  SENT
+  FAILED
+  SKIPPED_DISABLED
+  SKIPPED_QUOTA_EXCEEDED
+}
+
+// ==========================================
+// 1. 合作里別（租戶主表）與使用者帳號
+// ==========================================
+
+model Village {
+  id            String    @id @default(cuid())
+  slug          String    @unique @db.VarChar(80) // 公開入口網址 /v/[villageSlug]
+  city          String    @db.VarChar(32) // 縣市（如：台北市）
+  district      String    @db.VarChar(32) // 行政區（如：大安區）
+  name          String    @db.VarChar(32) // 里別（如：龍安里）
+  casePrefix    String    @unique @db.VarChar(8) // 案號前綴（如：TPDA01），確保跨里案號可讀且唯一
+  description   String?   @db.Text
+  officeAddress String?   @db.VarChar(255)
+  officePhone   String?   @db.VarChar(32)
+  isActive      Boolean   @default(true)
+  createdById   String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  deletedAt     DateTime?
+
+  // Relations
+  createdBy     User?                @relation("VillageCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  residents     User[]               @relation("UserHomeVillage")
+  admins        VillageAdmin[]
+  issues        Issue[]
+  statusLogs    IssueStatusLog[]
+  comments      IssueComment[]
+  upvotes       IssueUpvote[]
+  mediaAssets   MediaAsset[]
+  businesses    Business[]
+  lineConfig    VillageLineConfig?
+  webhookEvents LineWebhookEvent[]
+  bindTokens    LineBindToken[]
+  lineBindings  VillageLineBinding[]
+  pushLogs      LinePushLog[]
+  auditLogs     AuditLog[]
+
+  @@unique([city, district, name])
+  @@index([city, district, isActive])
+  @@index([isActive, deletedAt])
+  @@map("Vill_Village")
+}
+
+model User {
+  id              String     @id @default(cuid())
+  role            GlobalRole @default(RESIDENT)
+  email           String?    @unique @db.VarChar(255)
+  passwordHash    String?    @db.VarChar(255) // bcrypt 雜湊
+  lineLoginUserId String?    @unique @db.VarChar(64) // 平台統一 LINE Login Provider sub
+  displayName     String     @db.VarChar(64) // 公開顯示暱稱
+  realName        String?    @db.VarChar(64) // 真實姓名（僅本人與管理者可見，嚴禁公開）
+  phone           String?    @db.VarChar(32) // 聯絡電話（僅本人與管理者可見，嚴禁公開）
+  avatarUrl       String?    @db.VarChar(512)
+  homeVillageId   String? // 首次登入所選之所屬里別
+  isActive        Boolean    @default(true)
+  lastLoginAt     DateTime?
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+  deletedAt       DateTime?
+
+  // Relations
+  homeVillage        Village?             @relation("UserHomeVillage", fields: [homeVillageId], references: [id], onDelete: SetNull)
+  createdVillages    Village[]            @relation("VillageCreatedBy")
+  adminAssignments   VillageAdmin[]       @relation("VillageAdminUser")
+  assignedAdmins     VillageAdmin[]       @relation("VillageAdminAssignedBy")
+  reportedIssues     Issue[]              @relation("IssueReporter")
+  issueStatusLogs    IssueStatusLog[]     @relation("IssueStatusActor")
+  issueComments      IssueComment[]
+  issueUpvotes       IssueUpvote[]
+  uploadedMedia      MediaAsset[]
+  ownedBusinesses    Business[]           @relation("BusinessOwner")
+  reviewedBusinesses Business[]           @relation("BusinessReviewer")
+  updatedLineConfigs VillageLineConfig[]
+  lineBindTokens     LineBindToken[]
+  lineBindings       VillageLineBinding[]
+  linePushLogs       LinePushLog[]
+  auditLogs          AuditLog[]
+
+  @@index([homeVillageId])
+  @@index([role, isActive])
+  @@index([deletedAt])
+  @@map("Vill_User")
+}
+
+model VillageAdmin {
+  id           String           @id @default(cuid())
+  villageId    String
+  userId       String
+  adminRole    VillageAdminRole @default(VILLAGE_CHIEF)
+  title        String           @default("里長") @db.VarChar(32)
+  isActive     Boolean          @default(true)
+  assignedById String?
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+
+  // Relations
+  village    Village @relation(fields: [villageId], references: [id], onDelete: Cascade)
+  user       User    @relation("VillageAdminUser", fields: [userId], references: [id], onDelete: Cascade)
+  assignedBy User?   @relation("VillageAdminAssignedBy", fields: [assignedById], references: [id], onDelete: SetNull)
+
+  @@unique([villageId, userId])
+  @@index([userId, isActive])
+  @@index([villageId, isActive])
+  @@map("Vill_VillageAdmin")
+}
+
+// ==========================================
+// 2. 問題反應、時間軸、留言與 +1
+// ==========================================
+
+model Issue {
+  id           String        @id @default(cuid())
+  villageId    String
+  caseNumber   String        @unique @db.VarChar(32) // 例：TPDA01-20261230-001
+  reporterId   String
+  category     IssueCategory
+  title        String        @db.VarChar(120)
+  description  String        @db.Text
+  locationText String        @db.VarChar(255)
+  latitude     Decimal?      @db.Decimal(10, 7)
+  longitude    Decimal?      @db.Decimal(10, 7)
+  isPublic     Boolean       @default(true) // false = 僅該里管理者、總管理員與報案人可見
+  status       IssueStatus   @default(PENDING)
+  upvoteCount  Int           @default(0) // 與 IssueUpvote 於交易內同步維護
+  commentCount Int           @default(0) // 與 IssueComment 於交易內同步維護
+  resolvedAt   DateTime?
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+  deletedAt    DateTime?
+
+  // Relations
+  village    Village          @relation(fields: [villageId], references: [id], onDelete: Restrict)
+  reporter   User             @relation("IssueReporter", fields: [reporterId], references: [id], onDelete: Restrict)
+  statusLogs IssueStatusLog[]
+  comments   IssueComment[]
+  upvotes    IssueUpvote[]
+  media      MediaAsset[]
+  pushLogs   LinePushLog[]
+
+  @@index([villageId, isPublic, status, createdAt(sort: Desc)])
+  @@index([villageId, category, status, deletedAt])
+  @@index([villageId, status, deletedAt])
+  @@index([reporterId, deletedAt, createdAt(sort: Desc)])
+  @@map("Vill_Issue")
+}
+
+model IssueStatusLog {
+  id           String       @id @default(cuid())
+  villageId    String
+  issueId      String
+  actorId      String
+  fromStatus   IssueStatus? // 建案初始紀錄為 null
+  toStatus     IssueStatus
+  replyContent String?      @db.Text // 管理者回覆內容（公開案件對外顯示；不公開案件僅本人與管理者可見）
+  internalNote String?      @db.Text // 內部處理備註（僅管理者可見，API 永不對外回傳）
+  createdAt    DateTime     @default(now())
+
+  // Relations
+  village Village      @relation(fields: [villageId], references: [id], onDelete: Restrict)
+  issue   Issue        @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  actor   User         @relation("IssueStatusActor", fields: [actorId], references: [id], onDelete: Restrict)
+  media   MediaAsset[] // 管理者回覆所附完工照
+
+  @@index([issueId, createdAt(sort: Asc)])
+  @@index([villageId, createdAt(sort: Desc)])
+  @@map("Vill_IssueStatusLog")
+}
+
+model IssueComment {
+  id           String    @id @default(cuid())
+  villageId    String
+  issueId      String
+  authorId     String
+  content      String    @db.Text
+  isAdminReply Boolean   @default(false)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  deletedAt    DateTime?
+
+  // Relations
+  village Village @relation(fields: [villageId], references: [id], onDelete: Restrict)
+  issue   Issue   @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  author  User    @relation(fields: [authorId], references: [id], onDelete: Restrict)
+
+  @@index([issueId, deletedAt, createdAt(sort: Asc)])
+  @@index([villageId, authorId])
+  @@map("Vill_IssueComment")
+}
+
+model IssueUpvote {
+  id        String   @id @default(cuid())
+  villageId String
+  issueId   String
+  userId    String
+  createdAt DateTime @default(now())
+
+  // Relations
+  village Village @relation(fields: [villageId], references: [id], onDelete: Restrict)
+  issue   Issue   @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([issueId, userId])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([villageId, issueId])
+  @@map("Vill_IssueUpvote")
+}
+
+// ==========================================
+// 3. 媒體資產（搭配可抽換 StorageProvider）
+// ==========================================
+
+model MediaAsset {
+  id               String              @id @default(cuid())
+  villageId        String
+  uploaderId       String
+  ownerType        MediaOwnerType
+  issueId          String?
+  statusLogId      String? // 管理者回覆完工照對應之狀態紀錄
+  businessId       String?
+  storageProvider  StorageProviderType @default(RAILWAY_VOLUME)
+  storageKey       String              @unique @db.VarChar(512) // 例：villages/{villageId}/issues/{uuid}.webp
+  originalFilename String              @db.VarChar(255)
+  mimeType         String              @db.VarChar(64)
+  sizeBytes        Int
+  width            Int?
+  height           Int?
+  sortOrder        Int                 @default(0)
+  createdAt        DateTime            @default(now())
+  deletedAt        DateTime?
+
+  // Relations
+  village   Village         @relation(fields: [villageId], references: [id], onDelete: Restrict)
+  uploader  User            @relation(fields: [uploaderId], references: [id], onDelete: Restrict)
+  issue     Issue?          @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  statusLog IssueStatusLog? @relation(fields: [statusLogId], references: [id], onDelete: Cascade)
+  business  Business?       @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  @@index([issueId, ownerType, deletedAt, sortOrder])
+  @@index([statusLogId, deletedAt, sortOrder])
+  @@index([businessId, ownerType, deletedAt, sortOrder])
+  @@index([villageId, createdAt(sort: Desc)])
+  @@map("Vill_MediaAsset")
+}
+
+// ==========================================
+// 4. 在地工作室與商家黃頁
+// ==========================================
+
+model Business {
+  id              String           @id @default(cuid())
+  villageId       String
+  ownerId         String
+  name            String           @db.VarChar(120)
+  category        BusinessCategory
+  description     String           @db.Text
+  address         String           @db.VarChar(255)
+  phone           String?          @db.VarChar(32)
+  lineOfficialUrl String?          @db.VarChar(255)
+  websiteUrl      String?          @db.VarChar(255)
+  businessHours   String?          @db.VarChar(255)
+  residentOffer   String?          @db.VarChar(255) // 里民專屬優惠說明
+  status          BusinessStatus   @default(PENDING_REVIEW)
+  reviewedById    String?
+  reviewedAt      DateTime?
+  rejectionReason String?          @db.Text
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  deletedAt       DateTime?
+
+  // Relations
+  village    Village      @relation(fields: [villageId], references: [id], onDelete: Restrict)
+  owner      User         @relation("BusinessOwner", fields: [ownerId], references: [id], onDelete: Restrict)
+  reviewedBy User?        @relation("BusinessReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  media      MediaAsset[]
+
+  @@index([villageId, status, deletedAt, createdAt(sort: Desc)])
+  @@index([villageId, category, status, deletedAt])
+  @@index([ownerId, deletedAt])
+  @@map("Vill_Business")
+}
+
+// ==========================================
+// 5. 各里獨立 LINE 官方帳號整合與推播追蹤
+// ==========================================
+
+model VillageLineConfig {
+  id                    String    @id @default(cuid())
+  villageId             String    @unique
+  oaBasicId             String?   @db.VarChar(64) // 例：@123abcde（用於生成 Deep Link）
+  oaDisplayName         String?   @db.VarChar(120)
+  oaAddFriendUrl        String?   @db.VarChar(255) // 該里 LINE OA 加好友連結
+  channelId             String    @db.VarChar(64)
+  channelSecretEnc      String    @db.Text // AES-256-GCM 密文
+  channelAccessTokenEnc String    @db.Text // AES-256-GCM 密文
+  tokenLast4            String?   @db.VarChar(4) // Access Token 末四碼（供後台辨識，避免 GET 設定時解密）
+  encryptionKeyVersion  Int       @default(1) // 支援主金鑰版本輪替
+  isWebhookActive       Boolean   @default(true)
+  pushEnabled           Boolean   @default(false) // 各里後台開關：控制是否發送計費/限額 Push
+  monthlyPushQuota      Int       @default(200) // 預設對應 LINE 免費方案 200 則/月
+  monthlyPushCount      Int       @default(0)
+  quotaResetMonth       String?   @db.VarChar(7) // 格式 YYYY-MM，跨月自動歸零
+  lastVerifiedAt        DateTime?
+  updatedById           String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  // Relations
+  village   Village @relation(fields: [villageId], references: [id], onDelete: Cascade)
+  updatedBy User?   @relation(fields: [updatedById], references: [id], onDelete: SetNull)
+
+  @@map("Vill_VillageLineConfig")
+}
+
+model LineWebhookEvent {
+  id             String   @id @default(cuid())
+  villageId      String
+  webhookEventId String   @unique @db.VarChar(64) // LINE Webhook event.webhookEventId，用於無 Redis 環境防重放去重
+  receivedAt     DateTime @default(now())
+
+  // Relations
+  village Village @relation(fields: [villageId], references: [id], onDelete: Cascade)
+
+  @@index([villageId, receivedAt(sort: Desc)])
+  @@index([receivedAt])
+  @@map("Vill_LineWebhookEvent")
+}
+
+model LineBindToken {
+  id        String    @id @default(cuid())
+  villageId String
+  userId    String
+  tokenHash String    @unique @db.VarChar(64) // SHA-256(綁定碼)，資料庫不存明文短碼
+  expiresAt DateTime // 預設 10 分鐘後失效
+  usedAt    DateTime? // 一次性核銷時間，防重放攻擊
+  createdAt DateTime  @default(now())
+
+  // Relations
+  village Village @relation(fields: [villageId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([villageId, userId, expiresAt])
+  @@index([expiresAt])
+  @@map("Vill_LineBindToken")
+}
+
+model VillageLineBinding {
+  id           String   @id @default(cuid())
+  villageId    String
+  userId       String
+  oaLineUserId String   @db.VarChar(64) // 該里獨立 LINE OA Provider 下的 userId
+  isSubscribed Boolean  @default(true) // 收到 LINE unfollow 事件時更新為 false
+  boundAt      DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // Relations
+  village Village @relation(fields: [villageId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([villageId, userId])
+  @@unique([villageId, oaLineUserId])
+  @@index([villageId, isSubscribed])
+  @@map("Vill_VillageLineBinding")
+}
+
+model LinePushLog {
+  id             String                 @id @default(cuid())
+  villageId      String
+  userId         String
+  issueId        String?
+  eventType      String                 @db.VarChar(64) // 例：ISSUE_STATUS_CHANGED
+  status         LinePushDeliveryStatus
+  errorCode      String?                @db.VarChar(64)
+  idempotencyKey String                 @unique @db.VarChar(128) // 防重試重複推播
+  createdAt      DateTime               @default(now())
+
+  // Relations
+  village Village @relation(fields: [villageId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  issue   Issue?  @relation(fields: [issueId], references: [id], onDelete: SetNull)
+
+  @@index([villageId, createdAt(sort: Desc)])
+  @@index([issueId])
+  @@map("Vill_LinePushLog")
+}
+
+// ==========================================
+// 6. 系統稽核軌跡（對應 SDD_SECURITY.md）
+// ==========================================
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  villageId  String? // 平台總管理員全站操作可為 null
+  actorId    String?
+  action     String   @db.VarChar(80) // 例：VILLAGE_CREATED, LINE_CONFIG_UPDATED, BUSINESS_APPROVED
+  targetType String   @db.VarChar(40)
+  targetId   String   @db.VarChar(64)
+  metadata   Json? // 嚴禁紀錄密鑰、密碼或非必要個資
+  ipAddress  String?  @db.VarChar(64)
+  requestId  String?  @db.VarChar(64)
+  createdAt  DateTime @default(now())
+
+  // Relations
+  village Village? @relation(fields: [villageId], references: [id], onDelete: SetNull)
+  actor   User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([villageId, createdAt(sort: Desc)])
+  @@index([actorId, createdAt(sort: Desc)])
+  @@index([action, createdAt(sort: Desc)])
+  @@map("Vill_AuditLog")
+}
