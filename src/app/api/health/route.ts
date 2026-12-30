@@ -25,17 +25,17 @@ export async function GET(request: Request) {
     console.error("[HEALTH_STORAGE_ERROR]", { requestId, error });
   }
 
-  const allHealthy = dbUp && storageUp;
+  const overallStatus = dbUp ? (storageUp ? "ok" : "degraded") : "error";
 
   return NextResponse.json(
     {
-      status: allHealthy ? "ok" : "error",
+      status: overallStatus,
       db: dbUp ? "up" : "down",
-      storage: storageUp ? "up" : "down",
+      storage: storageUp ? "ok" : "degraded",
       requestId,
     },
     {
-      status: allHealthy ? 200 : 503,
+      status: dbUp ? 200 : 503,
       headers: {
         "X-Request-Id": requestId,
         "Cache-Control": "no-store",

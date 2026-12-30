@@ -24,6 +24,9 @@ ENV NODE_ENV=production
 RUN npx prisma generate
 RUN npm run build
 
+# Collect Prisma CLI and its transitive runtime dependencies (e.g. @prisma/config, effect, c12)
+RUN node -e 'const fs=require("fs"),p=require("path"),s=new Set();const w=n=>{if(s.has(n))return;s.add(n);const f=p.join("node_modules",n,"package.json");if(!fs.existsSync(f))return;for(const d of Object.keys(JSON.parse(fs.readFileSync(f,"utf8")).dependencies||{}))w(d);};w("prisma");for(const n of s){const src=p.join("node_modules",n),dst=p.join("/tmp/prisma-node-modules",n);if(fs.existsSync(src))fs.cpSync(src,dst,{recursive:true});}'
+
 # 3. Production runtime image
 FROM base AS runner
 WORKDIR /app
@@ -40,17 +43,17 @@ COPY --from=builder /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 
-# Copy Prisma schema, migrations, and CLI/engine for runtime `prisma migrate deploy`
+# Copy Prisma schema, generated client, and Prisma CLI with transitive runtime dependencies
 COPY --from=builder /app/prisma ./prisma
 COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
 COPY --from=builder /app/node_modules/@prisma ./node_modules/@prisma
-COPY --from=builder /app/node_modules/prisma ./node_modules/prisma
+COPY --from=builder /tmp/prisma-node-modules ./node_modules
 
-# Prepare default upload directory (mounted by Railway Volume at runtime)
-RUN mkdir -p /data/uploads && chown -R nextjs:nodejs /data/uploads
+# Prepare default upload directories (mounted by Railway Volume at runtime)
+RUN mkdir -p /data/uploads /app/data/uploads && chown -R nextjs:nodejs /data/uploads /app/data/uploads
 
 USER nextjs
 
 EXPOSE 3000
 
-CMD ["sh", "-c", "npx prisma migrate deploy && node server.js"]
+CMD ["sh", "-c", "node ./node_modules/prisma/build/index.js db push --skip-generate && node server.js"]
