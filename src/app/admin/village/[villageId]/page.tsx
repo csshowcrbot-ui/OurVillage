@@ -1099,10 +1099,10 @@ export default function VillageAdminPage() {
                     />
                     <div>
                       <p className="font-bold text-[#1F2937]">
-                        開啟主動進度推播（Push API，計入 LINE 每月訊息額度）
+                        啟用個人一對一主動 Push 推播（計入 LINE 每月訊息額度）
                       </p>
                       <p className="text-xs text-[#4B5563]">
-                        開啟後，當您更新案件狀態時會主動傳送 LINE 通知給已綁定的報案人。
+                        開啟後，更新案件狀態時會主動私訊通知已綁定的報案人；關閉時前台案件頁將自動切換為「免費輸入案號查詢」引導，不消耗個人推播額度（可搭配下方「群組公開進度自動推播」靈活控管每月免費 200 則額度）。
                       </p>
                     </div>
                   </label>

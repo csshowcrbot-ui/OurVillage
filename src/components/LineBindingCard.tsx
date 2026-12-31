@@ -35,15 +35,26 @@ interface BindTokenResponse {
   oaBasicId?: string | null;
 }
 
+export interface LineOaInfo {
+  isConfigured?: boolean;
+  isEnabled?: boolean;
+  oaBasicId?: string | null;
+  oaDisplayName?: string | null;
+  oaAddFriendUrl?: string | null;
+  pushEnabled?: boolean;
+}
+
 export function LineBindingCard({
   villageSlug,
   villageName,
-  oaConfigured = true,
+  caseNumber,
+  lineOa,
   callbackUrl,
 }: {
   villageSlug: string;
   villageName?: string;
-  oaConfigured?: boolean;
+  caseNumber?: string;
+  lineOa?: LineOaInfo | null;
   callbackUrl?: string;
 }) {
   const { user, loading: authLoading } = useAuth();
@@ -53,7 +64,11 @@ export function LineBindingCard({
   const [toggling, setToggling] = useState(false);
   const [tokenData, setTokenData] = useState<BindTokenResponse | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copiedQuery, setCopiedQuery] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const isConfigured = Boolean(lineOa?.isConfigured);
+  const pushEnabled = Boolean(lineOa?.pushEnabled);
 
   const loadBinding = useCallback(async () => {
     if (!user) return;
@@ -69,13 +84,94 @@ export function LineBindingCard({
   }, [user, villageSlug]);
 
   useEffect(() => {
-    if (!authLoading && user) {
+    if (isConfigured && pushEnabled && !authLoading && user) {
       void loadBinding();
     }
-  }, [authLoading, user, loadBinding]);
+  }, [isConfigured, pushEnabled, authLoading, user, loadBinding]);
 
-  if (!oaConfigured) {
+  // 情況 1：本里尚未啟用 LINE 官方帳號，直接不渲染
+  if (!isConfigured) {
     return null;
+  }
+
+  // 情況 2：已啟用 LINE 官方帳號但關閉一對一主動 Push 推播 → 顯示免費查案引導卡片
+  if (!pushEnabled) {
+    const queryText = caseNumber ? `查進度 ${caseNumber}` : "查進度";
+    const trimmedBasicId = lineOa?.oaBasicId?.trim() ?? "";
+    const basicIdWithAt = trimmedBasicId
+      ? trimmedBasicId.startsWith("@")
+        ? trimmedBasicId
+        : `@${trimmedBasicId}`
+      : "";
+    const oaMessageDeepLink = basicIdWithAt
+      ? `https://line.me/R/oaMessage/${basicIdWithAt}/?${encodeURIComponent(queryText)}`
+      : null;
+    const addFriendUrl = lineOa?.oaAddFriendUrl?.trim() || null;
+    const primaryLinkUrl = oaMessageDeepLink || addFriendUrl;
+    const primaryLinkLabel = oaMessageDeepLink
+      ? "一鍵開啟 LINE 查詢進度"
+      : "加入本里 LINE 官方帳號";
+
+    const handleCopyQuery = async () => {
+      const ok = await copyToClipboard(queryText);
+      if (ok) {
+        setCopiedQuery(true);
+        setTimeout(() => setCopiedQuery(false), 2500);
+      }
+    };
+
+    return (
+      <section className="ov-card border-2 border-[#B7E4C7] bg-[#F4FBF7] p-5">
+        <div className="flex items-start gap-3">
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#06C755] text-white">
+            <MessageCircle className="h-6 w-6" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <h3 className="text-lg font-extrabold text-[#1F2937]">
+              在{villageName ? `「${villageName}」` : "本里"} LINE 官方帳號免費查詢進度
+            </h3>
+            <p className="mt-1 text-sm text-[#4B5563]">
+              加入本里 LINE 官方帳號後，傳送「{queryText}」即可隨時免費查詢最新處理進度。
+            </p>
+          </div>
+        </div>
+
+        <div className="mt-4 flex flex-col gap-2 sm:flex-row">
+          {primaryLinkUrl && (
+            <a
+              href={primaryLinkUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="ov-btn ov-btn-line flex-1 sm:flex-none"
+            >
+              <ExternalLink className="h-5 w-5" />
+              {primaryLinkLabel}
+            </a>
+          )}
+          <button
+            type="button"
+            onClick={handleCopyQuery}
+            className="ov-btn ov-btn-secondary flex-1 sm:flex-none"
+          >
+            {copiedQuery ? (
+              <>
+                <Check className="h-4 w-4 text-[#1E6B52]" />
+                已複製查詢指令！
+              </>
+            ) : (
+              <>
+                <Copy className="h-4 w-4" />
+                複製「{queryText}」
+              </>
+            )}
+          </button>
+        </div>
+
+        <p className="mt-3 text-xs text-[#4B5563]">
+          若按鈕未自動帶入文字，可先點「複製」後貼到本里 LINE 官方帳號聊天室傳送即可免費查詢。
+        </p>
+      </section>
+    );
   }
 
   const isBound = Boolean(status?.bound ?? status?.isBound);

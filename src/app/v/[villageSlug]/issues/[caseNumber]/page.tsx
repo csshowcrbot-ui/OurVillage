@@ -68,7 +68,9 @@ function IssueDetailContent() {
         `/api/villages/${villageSlug}/issues/${encodeURIComponent(caseNumber)}`,
         { cache: "no-store" }
       ),
-      apiFetch<VillageSummary>(`/api/villages/${villageSlug}`),
+      apiFetch<VillageSummary>(`/api/villages/${villageSlug}`, {
+        cache: "no-store",
+      }),
     ]);
 
     if (villageRes.ok && villageRes.data) {
@@ -197,9 +199,7 @@ function IssueDetailContent() {
 
   const { issue, media, statusLogs, comments, hasUpvoted } = detail;
   const activeStepIdx = Math.max(0, STATUS_STEPS.indexOf(issue.status));
-  const oaConfigured = Boolean(
-    village?.lineOa?.isConfigured ?? village?.lineOa?.isEnabled ?? true
-  );
+  const lineOa = village?.lineOa ?? null;
 
   return (
     <main className="mx-auto max-w-3xl px-4 py-6 sm:py-8 space-y-6">
@@ -221,7 +221,11 @@ function IssueDetailContent() {
                 問題通報已送出！案號：{issue.caseNumber}
               </h2>
               <p className="mt-1 text-sm">
-                您可以記下案號隨時回來查詢，或立即在下方綁定本里 LINE 接收里長回覆通知。
+                {lineOa?.isConfigured && lineOa?.pushEnabled
+                  ? "您可以記下案號隨時回來查詢，或立即在下方綁定本里 LINE 接收里長回覆通知。"
+                  : lineOa?.isConfigured
+                  ? "您可以記下案號隨時回來查詢，或於下方透過本里 LINE 官方帳號免費輸入案號查詢進度。"
+                  : "您可以記下案號隨時回來查詢最新處理進度。"}
               </p>
             </div>
           </div>
@@ -371,11 +375,12 @@ function IssueDetailContent() {
         </div>
       </article>
 
-      {/* LINE 進度推播綁定卡片 */}
+      {/* LINE 進度推播綁定／免費查案引導卡片 */}
       <LineBindingCard
         villageSlug={villageSlug}
         villageName={village?.name}
-        oaConfigured={oaConfigured}
+        caseNumber={issue.caseNumber}
+        lineOa={lineOa}
         callbackUrl={`/v/${villageSlug}/issues/${caseNumber}`}
       />
 
