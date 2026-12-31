@@ -1,6 +1,9 @@
 import { CASE_NUMBER_REGEX } from "@/lib/constants";
 import { prisma } from "@/lib/prisma";
-import { redeemLineBindToken } from "./binding";
+import {
+  redeemLineBindToken,
+  redeemVillageGroupBindToken,
+} from "./binding";
 import { type LineMessage, replyLineMessage } from "./client";
 import {
   buildBindingSuccessFlexMessage,
@@ -50,6 +53,7 @@ export interface ProcessWebhookEventParams {
 }
 
 const BIND_COMMAND_REGEX = /^(?:綁定\s+)?(BIND-[A-Za-z0-9]{8})$/i;
+const GROUP_BIND_COMMAND_REGEX = /^綁定群組\s+(GRP-[A-Za-z0-9]{8})$/i;
 const EXPLICIT_CASE_COMMAND_REGEX = /^(?:\/查|查進度|查詢|進度)\s+#?([A-Za-z0-9-]+)$/;
 const HASH_CASE_COMMAND_REGEX = /^#([A-Za-z0-9-]+)$/;
 const KEYWORD_SEARCH_REGEX = /^(?:查詢|進度|查進度)\s+(.+)$/;
@@ -318,6 +322,25 @@ export async function processLineWebhookEvent(
     return;
   }
 
+  // 2b. 機器人離開群組事件：若為已綁定的推播群組，自動解除綁定並關閉群組推播
+  if (event.type === "leave" && event.source?.type === "group") {
+    const leftGroupId = event.source.groupId;
+    if (leftGroupId) {
+      await prisma.villageLineConfig.updateMany({
+        where: {
+          villageId,
+          notifyGroupId: leftGroupId,
+        },
+        data: {
+          notifyGroupId: null,
+          notifyGroupName: null,
+          groupPushEnabled: false,
+        },
+      });
+    }
+    return;
+  }
+
   // 3. 文字訊息事件
   if (
     event.type !== "message" ||
@@ -335,6 +358,35 @@ export async function processLineWebhookEvent(
 
   const sourceType = event.source?.type ?? "user";
   const isGroup = sourceType === "group" || sourceType === "room";
+
+  // 3a-0. 群組推播綁定指令（綁定群組 GRP-XXXXXXXX）
+  const groupBindMatch = rawText.match(GROUP_BIND_COMMAND_REGEX);
+  if (groupBindMatch) {
+    if (sourceType !== "group" || !event.source?.groupId) {
+      await replyLineMessage(channelAccessToken, event.replyToken, [
+        textMessage(
+          "群組綁定指令僅限於 LINE 群組中使用，請先將本里官方帳號加入群組後，再於群組中傳送此指令。"
+        ),
+      ]);
+      return;
+    }
+
+    const redeemResult = await redeemVillageGroupBindToken({
+      villageId,
+      rawCode: groupBindMatch[1],
+      groupId: event.source.groupId,
+      accessToken: channelAccessToken,
+    });
+
+    const replyMsg = redeemResult.ok
+      ? textMessage(
+          `已成功綁定本群組接收『${villageName}』公開案件進度推播！（僅推播公開案件，不公開案件絕不顯示於群組）`
+        )
+      : buildBindFailureMessage(redeemResult.reason);
+
+    await replyLineMessage(channelAccessToken, event.replyToken, [replyMsg]);
+    return;
+  }
 
   // 3a. 綁定碼指令（BIND-XXXXXXXX 或 綁定 BIND-XXXXXXXX）
   const bindMatch = rawText.match(BIND_COMMAND_REGEX);

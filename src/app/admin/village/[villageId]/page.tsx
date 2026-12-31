@@ -19,7 +19,9 @@ import {
   Send,
   ShieldAlert,
   Store,
+  Unlink,
   User,
+  Users,
   XCircle,
 } from "lucide-react";
 import {
@@ -62,9 +64,19 @@ interface LineConfigSummary {
   isEnabled?: boolean;
   pushEnabled?: boolean;
   pushNotificationsEnabled?: boolean;
+  hasNotifyGroup?: boolean;
+  notifyGroupIdLast4?: string | null;
+  notifyGroupName?: string | null;
+  groupPushEnabled?: boolean;
   monthlyPushCount?: number;
   monthlyPushQuota?: number;
   lastVerifiedAt?: string | null;
+}
+
+interface GroupBindTokenResponse {
+  bindCode: string;
+  commandText: string;
+  expiresAt: string;
 }
 
 const ALL_ISSUE_STATUSES = Object.keys(ISSUE_STATUS_META) as IssueStatus[];
@@ -113,10 +125,17 @@ export default function VillageAdminPage() {
   const [channelAccessToken, setChannelAccessToken] = useState("");
   const [isWebhookActive, setIsWebhookActive] = useState(true);
   const [pushEnabled, setPushEnabled] = useState(false);
+  const [groupPushEnabled, setGroupPushEnabled] = useState(false);
   const [monthlyPushQuota, setMonthlyPushQuota] = useState(200);
   const [savingLine, setSavingLine] = useState(false);
   const [testingLine, setTestingLine] = useState(false);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [groupBindToken, setGroupBindToken] =
+    useState<GroupBindTokenResponse | null>(null);
+  const [creatingGroupToken, setCreatingGroupToken] = useState(false);
+  const [clearingGroup, setClearingGroup] = useState(false);
+  const [togglingGroupPush, setTogglingGroupPush] = useState(false);
+  const [copiedGroupCmd, setCopiedGroupCmd] = useState(false);
 
   const hasAccess = isSuperAdmin || isVillageAdminFor(villageId);
   const currentManaged = managedVillages.find((v) => v.villageId === villageId);
@@ -168,6 +187,7 @@ export default function VillageAdminPage() {
       setPushEnabled(
         Boolean(cfg.pushEnabled ?? cfg.pushNotificationsEnabled ?? false)
       );
+      setGroupPushEnabled(Boolean(cfg.groupPushEnabled ?? false));
       setMonthlyPushQuota(cfg.monthlyPushQuota ?? 200);
     }
     setLoadingLine(false);
@@ -330,6 +350,7 @@ export default function VillageAdminPage() {
           isEnabled: isWebhookActive,
           pushEnabled,
           pushNotificationsEnabled: pushEnabled,
+          groupPushEnabled,
           monthlyPushQuota: Number(monthlyPushQuota) || 200,
         }),
       }
@@ -390,6 +411,98 @@ export default function VillageAdminPage() {
     if (ok) {
       setCopiedWebhook(true);
       setTimeout(() => setCopiedWebhook(false), 2000);
+    }
+  };
+
+  const handleCreateGroupBindToken = async () => {
+    setNotice(null);
+    setCreatingGroupToken(true);
+    const res = await apiFetch<GroupBindTokenResponse>(
+      `/api/admin/villages/${villageId}/line-config/group-bind-token`,
+      { method: "POST" }
+    );
+    setCreatingGroupToken(false);
+
+    if (res.ok && res.data) {
+      setGroupBindToken(res.data);
+      setCopiedGroupCmd(false);
+      setNotice({
+        type: "ok",
+        text: "已產生 10 分鐘一次性群組綁定指令，請複製並貼至目標 LINE 群組送出！",
+      });
+    } else {
+      setNotice({
+        type: "err",
+        text:
+          res.error?.message ??
+          "產生群組綁定指令失敗，請確認已先儲存並啟用 LINE 官方帳號設定。",
+      });
+    }
+  };
+
+  const handleCopyGroupCmd = async () => {
+    if (!groupBindToken) return;
+    const copied = await copyToClipboard(groupBindToken.commandText);
+    if (copied) {
+      setCopiedGroupCmd(true);
+      setTimeout(() => setCopiedGroupCmd(false), 2000);
+    }
+  };
+
+  const handleToggleGroupPush = async (nextChecked: boolean) => {
+    setGroupPushEnabled(nextChecked);
+    if (!lineConfig?.channelId) return;
+    setNotice(null);
+    setTogglingGroupPush(true);
+    const res = await apiFetch<LineConfigSummary>(
+      `/api/admin/villages/${villageId}/line-config`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ groupPushEnabled: nextChecked }),
+      }
+    );
+    setTogglingGroupPush(false);
+    if (res.ok) {
+      setNotice({
+        type: "ok",
+        text: nextChecked
+          ? "已啟用 LINE 群組公開案件進度自動推播！"
+          : "已暫停 LINE 群組公開案件進度自動推播。",
+      });
+      await loadLineConfig();
+    } else {
+      setGroupPushEnabled(!nextChecked);
+      setNotice({
+        type: "err",
+        text: res.error?.message ?? "更新群組推播開關失敗。",
+      });
+    }
+  };
+
+  const handleClearNotifyGroup = async () => {
+    setNotice(null);
+    setClearingGroup(true);
+    const res = await apiFetch<LineConfigSummary>(
+      `/api/admin/villages/${villageId}/line-config`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ clearNotifyGroup: true }),
+      }
+    );
+    setClearingGroup(false);
+
+    if (res.ok) {
+      setGroupBindToken(null);
+      setNotice({
+        type: "ok",
+        text: "已解除 LINE 群組綁定並關閉群組自動推播。",
+      });
+      await loadLineConfig();
+    } else {
+      setNotice({
+        type: "err",
+        text: res.error?.message ?? "解除群組綁定失敗，請稍後再試。",
+      });
     }
   };
 
@@ -1053,6 +1166,185 @@ export default function VillageAdminPage() {
                   </button>
                 </div>
               </form>
+
+              {/* 步驟 3：LINE 群組公開進度自動推播 */}
+              <div className="ov-card p-5 sm:p-6 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Users className="h-5 w-5 text-[#1E6B52]" />
+                    <h2 className="text-lg font-extrabold text-[#1F2937]">
+                      步驟 3：LINE 群組公開進度自動推播
+                    </h2>
+                  </div>
+                  {lineConfig?.hasNotifyGroup ? (
+                    <span className="rounded-full bg-[#D1FAE5] px-3 py-1 text-xs font-bold text-[#065F46]">
+                      已綁定推播群組
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-[#F3EFE8] px-3 py-1 text-xs font-bold text-[#4B5563]">
+                      尚未綁定群組
+                    </span>
+                  )}
+                </div>
+
+                <div className="rounded-2xl border border-[#CBE4D8] bg-[#F2FBF7] p-4 text-xs leading-relaxed text-[#14503D]">
+                  <p className="font-bold">隱私與額度保護原則：</p>
+                  <p className="mt-1">
+                    僅推播「<strong>公開案件</strong>」的狀態異動與里辦公處回覆；
+                    <strong>不公開案件絕不會推播或顯示於任何群組</strong>。
+                    群組推播與報案人一對一推播共用本里每月 Push 推播安全上限。
+                  </p>
+                </div>
+
+                {/* 目前綁定狀態與解除按鈕 */}
+                <div className="flex flex-col gap-3 rounded-2xl border border-[#E2D9C8] bg-[#FAF8F5] p-4 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <p className="text-xs font-bold text-[#4B5563]">
+                      目前綁定的推播群組
+                    </p>
+                    {lineConfig?.hasNotifyGroup ? (
+                      <p className="mt-1 text-base font-extrabold text-[#1F2937]">
+                        {lineConfig.notifyGroupName || "已綁定 LINE 群組"}
+                        {lineConfig.notifyGroupIdLast4 && (
+                          <span className="ml-2 font-mono text-xs font-semibold text-[#4B5563]">
+                            (ID ****{lineConfig.notifyGroupIdLast4})
+                          </span>
+                        )}
+                      </p>
+                    ) : (
+                      <p className="mt-1 text-sm font-semibold text-[#6B7280]">
+                        尚未綁定（請使用下方按鈕產生群組綁定指令）
+                      </p>
+                    )}
+                  </div>
+
+                  {lineConfig?.hasNotifyGroup && (
+                    <button
+                      type="button"
+                      disabled={clearingGroup}
+                      onClick={handleClearNotifyGroup}
+                      className="ov-btn ov-btn-secondary shrink-0 text-sm text-[#B91C1C]"
+                    >
+                      {clearingGroup ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          解除中…
+                        </>
+                      ) : (
+                        <>
+                          <Unlink className="h-4 w-4" />
+                          一鍵解除綁定
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+
+                {/* 群組推播開關 */}
+                <label className="flex cursor-pointer items-start gap-3 rounded-2xl border border-[#E2D9C8] bg-[#FAF8F5] p-4">
+                  <input
+                    type="checkbox"
+                    disabled={togglingGroupPush || !lineConfig?.channelId}
+                    checked={groupPushEnabled}
+                    onChange={(e) =>
+                      void handleToggleGroupPush(e.target.checked)
+                    }
+                    className="mt-1 h-5 w-5 accent-[#1E6B52]"
+                  />
+                  <div>
+                    <p className="font-bold text-[#1F2937]">
+                      啟用群組公開案件進度自動推播
+                    </p>
+                    <p className="text-xs text-[#4B5563]">
+                      開啟後，每當您更新公開案件狀態並回覆時，系統將自動推送進度卡片至已綁定的 LINE 群組。
+                    </p>
+                  </div>
+                </label>
+
+                {/* 產生群組綁定指令 */}
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      disabled={creatingGroupToken || !lineConfig?.channelId}
+                      onClick={handleCreateGroupBindToken}
+                      className="ov-btn ov-btn-primary text-sm"
+                    >
+                      {creatingGroupToken ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          產生指令中…
+                        </>
+                      ) : (
+                        <>
+                          <KeyRound className="h-4 w-4" />
+                          產生群組綁定指令
+                        </>
+                      )}
+                    </button>
+                    {!lineConfig?.channelId && (
+                      <span className="text-xs font-semibold text-[#B45309]">
+                        請先完成上方步驟 2 並儲存 LINE 設定後再產生綁定指令。
+                      </span>
+                    )}
+                  </div>
+
+                  {groupBindToken && (
+                    <div className="rounded-2xl border-2 border-[#1E6B52] bg-[#F2FBF7] p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-sm font-extrabold text-[#14503D]">
+                          一次性群組綁定指令（10 分鐘內有效）
+                        </p>
+                        <span className="text-xs font-bold text-[#4B5563]">
+                          有效期限：{formatDateTimeTW(groupBindToken.expiresAt)}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-col gap-2 sm:flex-row">
+                        <input
+                          type="text"
+                          readOnly
+                          value={groupBindToken.commandText}
+                          className="ov-input flex-1 bg-white font-mono text-base font-extrabold text-[#14503D]"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleCopyGroupCmd}
+                          className="ov-btn ov-btn-primary shrink-0"
+                        >
+                          {copiedGroupCmd ? (
+                            <>
+                              <Check className="h-4 w-4" />
+                              已複製指令！
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-4 w-4" />
+                              一鍵複製指令
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <ol className="list-decimal space-y-1 pl-5 text-xs leading-relaxed text-[#4B5563]">
+                    <li>
+                      請先至 LINE Official Account Manager 開啟「允許機器人加入群組或多人聊天室」，並將本里 LINE 官方帳號邀請進入欲推播的里民群組。
+                    </li>
+                    <li>
+                      點擊上方「產生群組綁定指令」並複製完整指令（格式為{" "}
+                      <code className="font-mono font-bold text-[#1F2937]">
+                        綁定群組 GRP-XXXXXXXX
+                      </code>
+                      ）。
+                    </li>
+                    <li>
+                      於該 LINE 群組聊天室中直接貼上並傳送，收到官方帳號回覆「已成功綁定本群組」後，重新整理本頁即可看到群組名稱並開始自動推播。
+                    </li>
+                  </ol>
+                </div>
+              </div>
             </>
           )}
         </section>

@@ -42,6 +42,7 @@ async function safeRecordPushLog(params: {
   villageId: string;
   userId: string;
   issueId: string;
+  targetGroupId?: string | null;
   status: LinePushDeliveryStatus;
   idempotencyKey: string;
   errorCode?: string | null;
@@ -52,6 +53,7 @@ async function safeRecordPushLog(params: {
         villageId: params.villageId,
         userId: params.userId,
         issueId: params.issueId,
+        targetGroupId: params.targetGroupId ?? null,
         eventType: PUSH_EVENT_TYPE,
         status: params.status,
         errorCode: params.errorCode?.slice(0, 64) ?? null,
@@ -70,12 +72,12 @@ async function safeRecordPushLog(params: {
 
 /**
  * 派發案件進度更新 LINE Push 通知（供 api-core 呼叫）。
- * 內建雙重開關檢查、本月額度控管、不公開案件零洩漏卡片與安全降級（絕不拋錯回滾呼叫端交易）。
+ * 內建雙重開關檢查、本月額度控管、不公開案件零洩漏卡片、指定 LINE 群組公開案件推播與安全降級（絕不拋錯回滾呼叫端交易）。
  */
 export async function dispatchIssueUpdatePush(
   payload: IssuePushPayload
 ): Promise<{ sentCount: number; skippedReason?: string }> {
-  const idempotencyKey = crypto.randomUUID();
+  const reporterIdempotencyKey = crypto.randomUUID();
 
   try {
     const config = await prisma.villageLineConfig.findUnique({
@@ -83,49 +85,50 @@ export async function dispatchIssueUpdatePush(
       select: {
         isWebhookActive: true,
         pushEnabled: true,
+        groupPushEnabled: true,
+        notifyGroupId: true,
         monthlyPushQuota: true,
         channelAccessTokenEnc: true,
       },
     });
 
-    // 雙重開關：必須同時啟用該里 LINE 整合與 Push 推播
-    if (!config || !config.isWebhookActive || !config.pushEnabled) {
+    if (!config || !config.isWebhookActive) {
       if (config) {
         await safeRecordPushLog({
           villageId: payload.villageId,
           userId: payload.reporterId,
           issueId: payload.issueId,
           status: LinePushDeliveryStatus.SKIPPED_DISABLED,
-          idempotencyKey,
+          idempotencyKey: reporterIdempotencyKey,
         });
       }
       return { sentCount: 0, skippedReason: "PUSH_DISABLED" };
     }
 
-    // 檢查報案人是否已綁定該里 LINE 且維持訂閱狀態
-    const binding = await prisma.villageLineBinding.findUnique({
-      where: {
-        villageId_userId: {
-          villageId: payload.villageId,
-          userId: payload.reporterId,
-        },
-      },
-      select: {
-        oaLineUserId: true,
-        isSubscribed: true,
-      },
-    });
+    const shouldPushReporter = config.pushEnabled === true;
+    // 硬性資安條件：不公開案件（payload.isPublic === false）絕對禁止推播到群組！
+    const shouldPushGroup =
+      payload.isPublic === true &&
+      config.isWebhookActive === true &&
+      config.groupPushEnabled === true &&
+      Boolean(config.notifyGroupId);
 
-    if (!binding || !binding.isSubscribed) {
-      return { sentCount: 0, skippedReason: "REPORTER_NOT_BOUND" };
+    if (!shouldPushReporter && !shouldPushGroup) {
+      await safeRecordPushLog({
+        villageId: payload.villageId,
+        userId: payload.reporterId,
+        issueId: payload.issueId,
+        status: LinePushDeliveryStatus.SKIPPED_DISABLED,
+        idempotencyKey: reporterIdempotencyKey,
+      });
+      return { sentCount: 0, skippedReason: "PUSH_DISABLED" };
     }
 
-    // 檢查本月 LinePushLog 已發送數量是否低於 monthlyPushQuota
     const now = new Date();
     const currentMonth = getCurrentTaipeiMonthKey(now);
     const monthStart = getCurrentTaipeiMonthStart(now);
 
-    const sentThisMonth = await prisma.linePushLog.count({
+    let runningSentCount = await prisma.linePushLog.count({
       where: {
         villageId: payload.villageId,
         status: LinePushDeliveryStatus.SENT,
@@ -133,75 +136,168 @@ export async function dispatchIssueUpdatePush(
       },
     });
 
-    if (sentThisMonth >= config.monthlyPushQuota) {
-      await safeRecordPushLog({
-        villageId: payload.villageId,
-        userId: payload.reporterId,
-        issueId: payload.issueId,
-        status: LinePushDeliveryStatus.SKIPPED_QUOTA_EXCEEDED,
-        idempotencyKey,
+    let accessToken: string | null = null;
+    const getAccessToken = (): string => {
+      if (!accessToken) {
+        accessToken = decryptSecret(
+          config.channelAccessTokenEnc,
+          buildLineConfigAad(payload.villageId)
+        );
+      }
+      return accessToken;
+    };
+
+    let sentCount = 0;
+    let lastSkippedReason: string | undefined;
+
+    // 1. 一對一通報人推播（既有行為）
+    if (shouldPushReporter) {
+      const binding = await prisma.villageLineBinding.findUnique({
+        where: {
+          villageId_userId: {
+            villageId: payload.villageId,
+            userId: payload.reporterId,
+          },
+        },
+        select: {
+          oaLineUserId: true,
+          isSubscribed: true,
+        },
       });
-      return { sentCount: 0, skippedReason: "QUOTA_EXCEEDED" };
+
+      if (!binding || !binding.isSubscribed) {
+        lastSkippedReason = "REPORTER_NOT_BOUND";
+      } else if (runningSentCount >= config.monthlyPushQuota) {
+        await safeRecordPushLog({
+          villageId: payload.villageId,
+          userId: payload.reporterId,
+          issueId: payload.issueId,
+          status: LinePushDeliveryStatus.SKIPPED_QUOTA_EXCEEDED,
+          idempotencyKey: reporterIdempotencyKey,
+        });
+        lastSkippedReason = "QUOTA_EXCEEDED";
+      } else {
+        const flexMessage = buildIssueUpdatePushFlexMessage({
+          villageSlug: payload.villageSlug,
+          villageName: payload.villageName,
+          caseNumber: payload.caseNumber,
+          title: payload.title,
+          isPublic: payload.isPublic,
+          fromStatus: payload.fromStatus,
+          toStatus: payload.toStatus,
+          replyContent: payload.replyContent,
+        });
+
+        const result = await pushLineMessage(
+          getAccessToken(),
+          binding.oaLineUserId,
+          [flexMessage],
+          reporterIdempotencyKey
+        );
+
+        if (result.ok) {
+          sentCount += 1;
+          runningSentCount += 1;
+          await safeRecordPushLog({
+            villageId: payload.villageId,
+            userId: payload.reporterId,
+            issueId: payload.issueId,
+            status: LinePushDeliveryStatus.SENT,
+            idempotencyKey: reporterIdempotencyKey,
+          });
+        } else {
+          await safeRecordPushLog({
+            villageId: payload.villageId,
+            userId: payload.reporterId,
+            issueId: payload.issueId,
+            status: LinePushDeliveryStatus.FAILED,
+            errorCode: result.errorCode,
+            idempotencyKey: reporterIdempotencyKey,
+          });
+          lastSkippedReason = `LINE_PUSH_FAILED:${result.errorCode}`;
+        }
+      }
     }
 
-    // 解密該里 Channel Access Token（AAD = village:{villageId}:line-config）
-    const accessToken = decryptSecret(
-      config.channelAccessTokenEnc,
-      buildLineConfigAad(payload.villageId)
-    );
+    // 2. 指定 LINE 群組推播（僅限公開案件 isPublic === true）
+    if (shouldPushGroup && config.notifyGroupId) {
+      const groupIdempotencyKey = crypto.randomUUID();
+      if (runningSentCount >= config.monthlyPushQuota) {
+        await safeRecordPushLog({
+          villageId: payload.villageId,
+          userId: payload.reporterId,
+          issueId: payload.issueId,
+          targetGroupId: config.notifyGroupId,
+          status: LinePushDeliveryStatus.SKIPPED_QUOTA_EXCEEDED,
+          idempotencyKey: groupIdempotencyKey,
+        });
+        if (sentCount === 0) {
+          lastSkippedReason = "QUOTA_EXCEEDED";
+        }
+      } else {
+        const groupFlexMessage = buildIssueUpdatePushFlexMessage({
+          villageSlug: payload.villageSlug,
+          villageName: payload.villageName,
+          caseNumber: payload.caseNumber,
+          title: payload.title,
+          isPublic: true,
+          fromStatus: payload.fromStatus,
+          toStatus: payload.toStatus,
+          replyContent: payload.replyContent,
+        });
 
-    const flexMessage = buildIssueUpdatePushFlexMessage({
-      villageSlug: payload.villageSlug,
-      villageName: payload.villageName,
-      caseNumber: payload.caseNumber,
-      title: payload.title,
-      isPublic: payload.isPublic,
-      fromStatus: payload.fromStatus,
-      toStatus: payload.toStatus,
-      replyContent: payload.replyContent,
-    });
+        const groupResult = await pushLineMessage(
+          getAccessToken(),
+          config.notifyGroupId,
+          [groupFlexMessage],
+          groupIdempotencyKey
+        );
 
-    const result = await pushLineMessage(
-      accessToken,
-      binding.oaLineUserId,
-      [flexMessage],
-      idempotencyKey
-    );
+        if (groupResult.ok) {
+          sentCount += 1;
+          runningSentCount += 1;
+          await safeRecordPushLog({
+            villageId: payload.villageId,
+            userId: payload.reporterId,
+            issueId: payload.issueId,
+            targetGroupId: config.notifyGroupId,
+            status: LinePushDeliveryStatus.SENT,
+            idempotencyKey: groupIdempotencyKey,
+          });
+        } else {
+          await safeRecordPushLog({
+            villageId: payload.villageId,
+            userId: payload.reporterId,
+            issueId: payload.issueId,
+            targetGroupId: config.notifyGroupId,
+            status: LinePushDeliveryStatus.FAILED,
+            errorCode: groupResult.errorCode,
+            idempotencyKey: groupIdempotencyKey,
+          });
+          if (sentCount === 0) {
+            lastSkippedReason = `LINE_PUSH_FAILED:${groupResult.errorCode}`;
+          }
+        }
+      }
+    }
 
-    if (result.ok) {
-      await safeRecordPushLog({
-        villageId: payload.villageId,
-        userId: payload.reporterId,
-        issueId: payload.issueId,
-        status: LinePushDeliveryStatus.SENT,
-        idempotencyKey,
-      });
-
+    if (sentCount > 0) {
       await prisma.villageLineConfig
         .update({
           where: { villageId: payload.villageId },
           data: {
-            monthlyPushCount: sentThisMonth + 1,
+            monthlyPushCount: runningSentCount,
             quotaResetMonth: currentMonth,
           },
         })
         .catch(() => {});
 
-      return { sentCount: 1 };
+      return { sentCount };
     }
-
-    await safeRecordPushLog({
-      villageId: payload.villageId,
-      userId: payload.reporterId,
-      issueId: payload.issueId,
-      status: LinePushDeliveryStatus.FAILED,
-      errorCode: result.errorCode,
-      idempotencyKey,
-    });
 
     return {
       sentCount: 0,
-      skippedReason: `LINE_PUSH_FAILED:${result.errorCode}`,
+      skippedReason: lastSkippedReason,
     };
   } catch (error) {
     console.error("[LINE_PUSH_DISPATCH_ERROR]", {
@@ -216,7 +312,7 @@ export async function dispatchIssueUpdatePush(
       issueId: payload.issueId,
       status: LinePushDeliveryStatus.FAILED,
       errorCode: "INTERNAL_ERROR",
-      idempotencyKey,
+      idempotencyKey: reporterIdempotencyKey,
     });
 
     return { sentCount: 0, skippedReason: "INTERNAL_ERROR" };

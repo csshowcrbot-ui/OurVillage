@@ -3,20 +3,31 @@ import { ApiError } from "@/lib/api-response";
 import { LINE_BIND_TOKEN_TTL_MINUTES } from "@/lib/constants";
 import { sha256Hex } from "@/lib/crypto";
 import { prisma } from "@/lib/prisma";
+import { getLineGroupSummary } from "./client";
 
 // 32 個大寫英數字元，排除易混淆的 0/O/1/I，可用 bitmask (byte & 31) 均勻取樣無偏差
 const BIND_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const BIND_CODE_LENGTH = 8;
 
 export const BIND_CODE_REGEX = /^BIND-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/;
+export const GROUP_BIND_CODE_REGEX =
+  /^GRP-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/;
 
-export function generateBindCode(): string {
+function generateRandomCodeSuffix(): string {
   const bytes = crypto.randomBytes(BIND_CODE_LENGTH);
   let suffix = "";
   for (let i = 0; i < BIND_CODE_LENGTH; i++) {
     suffix += BIND_CODE_ALPHABET[bytes[i] & 31];
   }
-  return `BIND-${suffix}`;
+  return suffix;
+}
+
+export function generateBindCode(): string {
+  return `BIND-${generateRandomCodeSuffix()}`;
+}
+
+export function generateGroupBindCode(): string {
+  return `GRP-${generateRandomCodeSuffix()}`;
 }
 
 export function buildLineBindDeepLink(
@@ -215,4 +226,149 @@ export async function redeemLineBindToken(params: {
       displayName: token.user.displayName,
     };
   });
+}
+
+export interface CreateGroupBindTokenResult {
+  configId: string;
+  bindCode: string;
+  commandText: string;
+  expiresAt: Date;
+}
+
+/**
+ * 產生 10 分鐘一次性 LINE 群組綁定碼（GRP-XXXXXXXX），僅存 SHA-256 雜湊於 VillageLineConfig。
+ */
+export async function createVillageGroupBindToken(
+  villageId: string
+): Promise<CreateGroupBindTokenResult> {
+  const lineConfig = await prisma.villageLineConfig.findUnique({
+    where: { villageId },
+    select: {
+      id: true,
+      isWebhookActive: true,
+    },
+  });
+
+  if (!lineConfig || !lineConfig.isWebhookActive) {
+    throw new ApiError(
+      "LINE_OA_NOT_CONFIGURED",
+      "此里尚未啟用 LINE 官方帳號整合服務，請先完成並啟用 Webhook 設定",
+      400
+    );
+  }
+
+  const bindCode = generateGroupBindCode();
+  const tokenHash = sha256Hex(bindCode);
+  const expiresAt = new Date(
+    Date.now() + LINE_BIND_TOKEN_TTL_MINUTES * 60 * 1000
+  );
+
+  await prisma.villageLineConfig.update({
+    where: { villageId },
+    data: {
+      groupBindTokenHash: tokenHash,
+      groupBindTokenExpiresAt: expiresAt,
+    },
+  });
+
+  return {
+    configId: lineConfig.id,
+    bindCode,
+    commandText: `綁定群組 ${bindCode}`,
+    expiresAt,
+  };
+}
+
+export type RedeemGroupBindTokenResult =
+  | {
+      ok: true;
+      groupId: string;
+      groupName: string | null;
+    }
+  | {
+      ok: false;
+      reason: "INVALID_FORMAT" | "NOT_FOUND" | "EXPIRED" | "ALREADY_USED";
+    };
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * 驗證並一次性核銷群組綁定碼（防重放）：
+ * 成功後寫入 notifyGroupId / notifyGroupName、開啟 groupPushEnabled，並立即清空雜湊與過期時間。
+ */
+export async function redeemVillageGroupBindToken(params: {
+  villageId: string;
+  rawCode: string;
+  groupId: string;
+  accessToken: string;
+}): Promise<RedeemGroupBindTokenResult> {
+  const normalized = params.rawCode.trim().toUpperCase();
+  if (!GROUP_BIND_CODE_REGEX.test(normalized)) {
+    return { ok: false, reason: "INVALID_FORMAT" };
+  }
+
+  const tokenHash = sha256Hex(normalized);
+  const now = new Date();
+
+  const config = await prisma.villageLineConfig.findUnique({
+    where: { villageId: params.villageId },
+    select: {
+      id: true,
+      groupBindTokenHash: true,
+      groupBindTokenExpiresAt: true,
+    },
+  });
+
+  if (!config || !config.groupBindTokenHash) {
+    return { ok: false, reason: "NOT_FOUND" };
+  }
+
+  if (!timingSafeHexEqual(config.groupBindTokenHash, tokenHash)) {
+    return { ok: false, reason: "NOT_FOUND" };
+  }
+
+  if (
+    !config.groupBindTokenExpiresAt ||
+    config.groupBindTokenExpiresAt <= now
+  ) {
+    return { ok: false, reason: "EXPIRED" };
+  }
+
+  // 查詢群組名稱（失敗時溫和降級為 null）
+  const summary = await getLineGroupSummary(params.accessToken, params.groupId);
+  const resolvedGroupName =
+    summary?.groupName && summary.groupName.trim().length > 0
+      ? summary.groupName.trim().slice(0, 120)
+      : null;
+
+  // 原子條件更新並立即清空 tokenHash，防止並發重放
+  const updated = await prisma.villageLineConfig.updateMany({
+    where: {
+      villageId: params.villageId,
+      groupBindTokenHash: tokenHash,
+      groupBindTokenExpiresAt: { gt: now },
+    },
+    data: {
+      notifyGroupId: params.groupId,
+      notifyGroupName: resolvedGroupName,
+      groupPushEnabled: true,
+      groupBindTokenHash: null,
+      groupBindTokenExpiresAt: null,
+    },
+  });
+
+  if (updated.count !== 1) {
+    return { ok: false, reason: "ALREADY_USED" };
+  }
+
+  return {
+    ok: true,
+    groupId: params.groupId,
+    groupName: resolvedGroupName,
+  };
 }

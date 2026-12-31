@@ -25,6 +25,12 @@ export interface LineBotInfo {
   markAsReadMode?: string;
 }
 
+export interface LineGroupSummary {
+  groupId: string;
+  groupName: string;
+  pictureUrl?: string;
+}
+
 export type LineApiResult<T = void> =
   | {
       ok: true;
@@ -219,4 +225,30 @@ export async function getLineBotInfo(
     channelAccessToken,
     parseJson: true,
   });
+}
+
+/**
+ * 呼叫 LINE Messaging API `/v2/bot/group/{groupId}/summary` 取得群組摘要資訊。
+ * 失敗時溫和降級回傳 null，絕不中斷綁定流程。
+ */
+export async function getLineGroupSummary(
+  channelAccessToken: string,
+  groupId: string
+): Promise<LineGroupSummary | null> {
+  if (!channelAccessToken || !groupId) {
+    return null;
+  }
+
+  const result = await callLineApi<LineGroupSummary>({
+    path: `/group/${encodeURIComponent(groupId)}/summary`,
+    method: "GET",
+    channelAccessToken,
+    parseJson: true,
+  });
+
+  if (!result.ok || !result.data) {
+    return null;
+  }
+
+  return result.data;
 }

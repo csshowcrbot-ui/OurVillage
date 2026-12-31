@@ -375,10 +375,15 @@ model VillageLineConfig {
   encryptionKeyVersion  Int       @default(1) // 支援主金鑰版本輪替
   isWebhookActive       Boolean   @default(true)
   pushEnabled           Boolean   @default(false) // 各里後台開關：控制是否發送計費/限額 Push
-  monthlyPushQuota      Int       @default(200) // 預設對應 LINE 免費方案 200 則/月
-  monthlyPushCount      Int       @default(0)
-  quotaResetMonth       String?   @db.VarChar(7) // 格式 YYYY-MM，跨月自動歸零
-  lastVerifiedAt        DateTime?
+  monthlyPushQuota        Int       @default(200) // 預設對應 LINE 免費方案 200 則/月
+  monthlyPushCount        Int       @default(0)
+  quotaResetMonth         String?   @db.VarChar(7) // 格式 YYYY-MM，跨月自動歸零
+  notifyGroupId           String?   @db.VarChar(64) // 公開案件進度推播目標 LINE 群組 ID
+  notifyGroupName         String?   @db.VarChar(120) // 目標 LINE 群組名稱（供後台顯示）
+  groupPushEnabled        Boolean   @default(false) // 是否啟用公開案件異動自動推播至指定群組
+  groupBindTokenHash      String?   @db.VarChar(64) // 群組一次性綁定碼 SHA-256 雜湊
+  groupBindTokenExpiresAt DateTime? // 群組一次性綁定碼有效期限
+  lastVerifiedAt          DateTime?
   updatedById           String?
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
@@ -446,6 +451,7 @@ model LinePushLog {
   villageId      String
   userId         String
   issueId        String?
+  targetGroupId  String?                @db.VarChar(64) // 群組推播目標 groupId（一對一推播為 null）
   eventType      String                 @db.VarChar(64) // 例：ISSUE_STATUS_CHANGED
   status         LinePushDeliveryStatus
   errorCode      String?                @db.VarChar(64)

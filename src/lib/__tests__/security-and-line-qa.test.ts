@@ -30,8 +30,14 @@ import {
 const mockPrisma = vi.hoisted(() => ({
   villageLineConfig: {
     findUnique: vi.fn(),
+    update: vi.fn(),
+    updateMany: vi.fn(),
   },
   lineWebhookEvent: {
+    create: vi.fn(),
+  },
+  linePushLog: {
+    count: vi.fn(),
     create: vi.fn(),
   },
   issue: {
@@ -48,6 +54,8 @@ const mockPrisma = vi.hoisted(() => ({
 }));
 
 const mockReplyLineMessage = vi.hoisted(() => vi.fn());
+const mockPushLineMessage = vi.hoisted(() => vi.fn());
+const mockGetLineGroupSummary = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/prisma", () => ({
   prisma: mockPrisma,
@@ -55,8 +63,12 @@ vi.mock("@/lib/prisma", () => ({
 
 vi.mock("@/lib/line/client", () => ({
   replyLineMessage: mockReplyLineMessage,
+  pushLineMessage: mockPushLineMessage,
+  getLineGroupSummary: mockGetLineGroupSummary,
 }));
 
+import { sha256Hex } from "@/lib/crypto";
+import { dispatchIssueUpdatePush } from "@/lib/line/push";
 import { processLineWebhookEvent } from "@/lib/line/webhook";
 import { POST as lineWebhookPost } from "@/app/api/line/webhook/[villageId]/route";
 
@@ -514,5 +526,185 @@ describe("QA Stage 3 — AES-256-GCM AAD tamper detection & Storage security", (
     expect(() =>
       generateStorageKey("../evil", MediaOwnerType.ISSUE_REPORT)
     ).toThrow(StorageValidationError);
+  });
+});
+
+describe("QA Stage 4 — LINE Group Binding & Public-Only Group Push", () => {
+  const villageId = "vil_group_qa_01";
+  const accessToken = "qa-group-access-token-9999";
+  let tokenEnc: string;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    process.env.LINE_CREDENTIAL_ENCRYPTION_KEY_V1 = TEST_KEY_V1;
+    process.env.LINE_CREDENTIAL_ENCRYPTION_KEY_CURRENT_VERSION = "1";
+    tokenEnc = encryptSecret(accessToken, buildLineConfigAad(villageId)).ciphertext;
+
+    mockReplyLineMessage.mockResolvedValue({ ok: true, status: 200 });
+    mockPushLineMessage.mockResolvedValue({ ok: true, status: 200 });
+    mockGetLineGroupSummary.mockResolvedValue({
+      groupId: "C_group_12345",
+      groupName: "龍安里里民大小事群組",
+    });
+    mockPrisma.linePushLog.count.mockResolvedValue(0);
+    mockPrisma.linePushLog.create.mockResolvedValue({ id: "log_1" });
+    mockPrisma.villageLineConfig.update.mockResolvedValue({});
+  });
+
+  it("NEVER pushes private issues (isPublic: false) to LINE group even when groupPushEnabled is true", async () => {
+    mockPrisma.villageLineConfig.findUnique.mockResolvedValue({
+      isWebhookActive: true,
+      pushEnabled: false,
+      groupPushEnabled: true,
+      notifyGroupId: "C_group_secret_check",
+      monthlyPushQuota: 200,
+      channelAccessTokenEnc: tokenEnc,
+    });
+
+    const result = await dispatchIssueUpdatePush({
+      villageId,
+      villageSlug: "daan-longan",
+      villageName: "龍安里",
+      issueId: "iss_private_1",
+      caseNumber: "TPDA01-20261231-001",
+      title: "不公開檢舉案件",
+      isPublic: false,
+      fromStatus: IssueStatus.PENDING,
+      toStatus: IssueStatus.IN_PROGRESS,
+      replyContent: "機密回覆內容",
+      reporterId: "usr_reporter_1",
+    });
+
+    expect(result.sentCount).toBe(0);
+    expect(mockPushLineMessage).not.toHaveBeenCalled();
+  });
+
+  it("pushes public issues (isPublic: true) to notifyGroupId when groupPushEnabled is true and logs targetGroupId", async () => {
+    mockPrisma.villageLineConfig.findUnique.mockResolvedValue({
+      isWebhookActive: true,
+      pushEnabled: false,
+      groupPushEnabled: true,
+      notifyGroupId: "C_group_public_ok",
+      monthlyPushQuota: 200,
+      channelAccessTokenEnc: tokenEnc,
+    });
+
+    const result = await dispatchIssueUpdatePush({
+      villageId,
+      villageSlug: "daan-longan",
+      villageName: "龍安里",
+      issueId: "iss_public_1",
+      caseNumber: "TPDA01-20261231-002",
+      title: "溫州街路燈不亮",
+      isPublic: true,
+      fromStatus: IssueStatus.PENDING,
+      toStatus: IssueStatus.RESOLVED,
+      replyContent: "已修復完成並重新點亮",
+      reporterId: "usr_reporter_1",
+    });
+
+    expect(result.sentCount).toBe(1);
+    expect(mockPushLineMessage).toHaveBeenCalledTimes(1);
+    expect(mockPushLineMessage).toHaveBeenCalledWith(
+      accessToken,
+      "C_group_public_ok",
+      expect.any(Array),
+      expect.any(String)
+    );
+    expect(mockPrisma.linePushLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          villageId,
+          userId: "usr_reporter_1",
+          issueId: "iss_public_1",
+          targetGroupId: "C_group_public_ok",
+          status: "SENT",
+        }),
+      })
+    );
+  });
+
+  it("parses and redeems group bind command '綁定群組 GRP-XXXXXXXX' in group webhook and clears token hash", async () => {
+    const rawCode = "GRP-8K4M9P2X";
+    const tokenHash = sha256Hex(rawCode);
+    const futureExpiry = new Date(Date.now() + 5 * 60 * 1000);
+
+    mockPrisma.villageLineConfig.findUnique.mockResolvedValue({
+      id: "cfg_group_1",
+      groupBindTokenHash: tokenHash,
+      groupBindTokenExpiresAt: futureExpiry,
+    });
+    mockPrisma.villageLineConfig.updateMany.mockResolvedValue({ count: 1 });
+
+    await processLineWebhookEvent({
+      villageId,
+      villageSlug: "daan-longan",
+      villageName: "龍安里",
+      channelAccessToken: accessToken,
+      event: {
+        type: "message",
+        replyToken: "rt_group_bind_ok",
+        source: { type: "group", groupId: "C_group_12345", userId: "U_admin" },
+        message: { type: "text", text: `綁定群組 ${rawCode}` },
+      },
+    });
+
+    expect(mockGetLineGroupSummary).toHaveBeenCalledWith(
+      accessToken,
+      "C_group_12345"
+    );
+    expect(mockPrisma.villageLineConfig.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          villageId,
+          groupBindTokenHash: tokenHash,
+        }),
+        data: expect.objectContaining({
+          notifyGroupId: "C_group_12345",
+          notifyGroupName: "龍安里里民大小事群組",
+          groupPushEnabled: true,
+          groupBindTokenHash: null,
+          groupBindTokenExpiresAt: null,
+        }),
+      })
+    );
+    expect(mockReplyLineMessage).toHaveBeenCalledTimes(1);
+    expect(mockReplyLineMessage).toHaveBeenCalledWith(
+      accessToken,
+      "rt_group_bind_ok",
+      [
+        {
+          type: "text",
+          text: "已成功綁定本群組接收『龍安里』公開案件進度推播！（僅推播公開案件，不公開案件絕不顯示於群組）",
+        },
+      ]
+    );
+  });
+
+  it("clears notifyGroupId and disables groupPushEnabled on group leave event", async () => {
+    mockPrisma.villageLineConfig.updateMany.mockResolvedValue({ count: 1 });
+
+    await processLineWebhookEvent({
+      villageId,
+      villageSlug: "daan-longan",
+      villageName: "龍安里",
+      channelAccessToken: accessToken,
+      event: {
+        type: "leave",
+        source: { type: "group", groupId: "C_group_12345" },
+      },
+    });
+
+    expect(mockPrisma.villageLineConfig.updateMany).toHaveBeenCalledWith({
+      where: {
+        villageId,
+        notifyGroupId: "C_group_12345",
+      },
+      data: {
+        notifyGroupId: null,
+        notifyGroupName: null,
+        groupPushEnabled: false,
+      },
+    });
   });
 });

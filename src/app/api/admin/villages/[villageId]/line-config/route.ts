@@ -33,6 +33,8 @@ const lineConfigPutSchema = z.object({
   isEnabled: z.boolean().optional(),
   pushEnabled: z.boolean().optional(),
   pushNotificationsEnabled: z.boolean().optional(),
+  groupPushEnabled: z.boolean().optional(),
+  clearNotifyGroup: z.boolean().optional(),
   monthlyPushQuota: z.number().int().min(0).max(100000).optional(),
 });
 
@@ -47,6 +49,9 @@ interface LineConfigRow {
   tokenLast4: string | null;
   isWebhookActive: boolean;
   pushEnabled: boolean;
+  notifyGroupId: string | null;
+  notifyGroupName: string | null;
+  groupPushEnabled: boolean;
   monthlyPushQuota: number;
   lastVerifiedAt: Date | null;
   updatedAt: Date;
@@ -72,6 +77,12 @@ function buildLineConfigSummary(
     isWebhookActive: config?.isWebhookActive ?? false,
     pushEnabled: config?.pushEnabled ?? false,
     pushNotificationsEnabled: config?.pushEnabled ?? false,
+    hasNotifyGroup: Boolean(config?.notifyGroupId),
+    notifyGroupIdLast4: config?.notifyGroupId
+      ? config.notifyGroupId.slice(-4)
+      : null,
+    notifyGroupName: config?.notifyGroupName ?? null,
+    groupPushEnabled: config?.groupPushEnabled ?? false,
     monthlyPushCount: sentThisMonth,
     monthlyPushQuota: config?.monthlyPushQuota ?? DEFAULT_MONTHLY_PUSH_QUOTA,
     lastVerifiedAt: config?.lastVerifiedAt?.toISOString() ?? null,
@@ -116,6 +127,9 @@ export async function GET(
           tokenLast4: true,
           isWebhookActive: true,
           pushEnabled: true,
+          notifyGroupId: true,
+          notifyGroupName: true,
+          groupPushEnabled: true,
           monthlyPushQuota: true,
           lastVerifiedAt: true,
           updatedAt: true,
@@ -177,6 +191,9 @@ export async function PUT(
         encryptionKeyVersion: true,
         isWebhookActive: true,
         pushEnabled: true,
+        notifyGroupId: true,
+        notifyGroupName: true,
+        groupPushEnabled: true,
         monthlyPushQuota: true,
       },
     });
@@ -226,6 +243,11 @@ export async function PUT(
       existing?.pushEnabled ??
       false;
 
+    const shouldClearNotifyGroup = parsed.clearNotifyGroup === true;
+    const nextGroupPushEnabled = shouldClearNotifyGroup
+      ? false
+      : (parsed.groupPushEnabled ?? existing?.groupPushEnabled ?? false);
+
     const nextMonthlyPushQuota =
       parsed.monthlyPushQuota ??
       existing?.monthlyPushQuota ??
@@ -267,6 +289,7 @@ export async function PUT(
         encryptionKeyVersion,
         isWebhookActive: nextIsWebhookActive,
         pushEnabled: nextPushEnabled,
+        groupPushEnabled: nextGroupPushEnabled,
         monthlyPushQuota: nextMonthlyPushQuota,
         quotaResetMonth: getCurrentTaipeiMonthKey(),
         updatedById: admin.id,
@@ -282,6 +305,15 @@ export async function PUT(
         encryptionKeyVersion,
         isWebhookActive: nextIsWebhookActive,
         pushEnabled: nextPushEnabled,
+        groupPushEnabled: nextGroupPushEnabled,
+        ...(shouldClearNotifyGroup
+          ? {
+              notifyGroupId: null,
+              notifyGroupName: null,
+              groupBindTokenHash: null,
+              groupBindTokenExpiresAt: null,
+            }
+          : {}),
         monthlyPushQuota: nextMonthlyPushQuota,
         updatedById: admin.id,
       },
@@ -296,6 +328,9 @@ export async function PUT(
         tokenLast4: true,
         isWebhookActive: true,
         pushEnabled: true,
+        notifyGroupId: true,
+        notifyGroupName: true,
+        groupPushEnabled: true,
         monthlyPushQuota: true,
         lastVerifiedAt: true,
         updatedAt: true,
@@ -313,6 +348,8 @@ export async function PUT(
         rotatedChannelAccessToken: Boolean(newTokenPlain),
         isWebhookActive: saved.isWebhookActive,
         pushEnabled: saved.pushEnabled,
+        groupPushEnabled: saved.groupPushEnabled,
+        clearedNotifyGroup: shouldClearNotifyGroup,
         monthlyPushQuota: saved.monthlyPushQuota,
       },
       ipAddress: extractClientIp(request),
