@@ -130,7 +130,7 @@ export default function NewBusinessPage() {
     setErrorMsg(null);
     setSubmitting(true);
 
-    const res = await apiFetch<{ id: string }>(
+    const res = await apiFetch<{ business?: { id: string }; id?: string }>(
       `/api/villages/${villageSlug}/businesses`,
       {
         method: "POST",
@@ -150,12 +150,13 @@ export default function NewBusinessPage() {
     );
     setSubmitting(false);
 
-    if (!res.ok || !res.data?.id) {
+    const createdId = res.data?.business?.id ?? res.data?.id;
+    if (!res.ok || !createdId) {
       setErrorMsg(res.error?.message ?? "提交失敗，請檢查欄位格式後重試。");
       return;
     }
 
-    setSubmittedId(res.data.id);
+    setSubmittedId(createdId);
   };
 
   return (

@@ -55,12 +55,15 @@ export default function BusinessDetailPage() {
   const loadBiz = useCallback(async () => {
     setLoading(true);
     setNotFound(false);
-    const res = await apiFetch<BusinessItem>(
-      `/api/villages/${villageSlug}/businesses/${businessId}`,
-      { cache: "no-store" }
-    );
-    if (res.ok && res.data) {
-      const b = res.data;
+    const res = await apiFetch<
+      { business?: BusinessItem } & Partial<BusinessItem>
+    >(`/api/villages/${villageSlug}/businesses/${businessId}`, {
+      cache: "no-store",
+    });
+    const b = res.ok
+      ? (res.data?.business ?? (res.data?.id ? (res.data as BusinessItem) : null))
+      : null;
+    if (b) {
       setBiz(b);
       setName(b.name);
       setCategory(b.category);
